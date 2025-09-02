@@ -50,32 +50,33 @@ def store_weather_data(df, lat, lon):
             defaults={'temp': row['temp'], 'rain': row['rain'], 'wind': row['wind']}
         )
 
-def prepare_lstm_data(df, feature="temp", past_days=30):
-    data = df[feature].values
+def prepare_lstm_data(df, features=["temp", "rain", "wind"], past_days=30):
+    """Prepare sequences for LSTM training."""
     X, y = [], []
-    for i in range(len(data) - past_days):
-        X.append(data[i:i+past_days])
-        y.append(data[i+past_days])
+    for i in range(len(df) - past_days):
+        X.append(df[features].iloc[i:i+past_days].values)
+        y.append(df[features].iloc[i+past_days].values)
     X, y = np.array(X), np.array(y)
-    X = X.reshape((X.shape[0], X.shape[1], 1))
     return X, y
 
-def build_lstm_model(input_shape):
+def build_lstm_model(input_shape, num_features=3):
+    """Build LSTM model to predict multiple features."""
     model = Sequential()
-    model.add(Input(shape=input_shape))  # Recommended Input layer
+    model.add(Input(shape=input_shape))
     model.add(LSTM(50, activation='relu'))
-    model.add(Dense(1))
+    model.add(Dense(num_features))  # output layer for temp, rain, wind
     model.compile(optimizer='adam', loss='mse')
     return model
 
 def predict_next_days(model, last_sequence, n_days=7):
+    """Predict next n_days for all features."""
     predictions = []
     seq = last_sequence.copy()
     for _ in range(n_days):
-        pred = model.predict(seq.reshape(1, len(seq),1), verbose=0)[0][0]
+        pred = model.predict(seq.reshape(1, *seq.shape), verbose=0)[0]
         predictions.append(pred)
-        seq = np.append(seq[1:], pred)
-    return predictions
+        seq = np.vstack([seq[1:], pred])
+    return np.array(predictions)
 
 # ----------------------------
 # Django View
@@ -90,34 +91,33 @@ def forecast_weather(request):
             lat = float(request.POST.get("latitude"))
             lon = float(request.POST.get("longitude"))
 
-            # 1. Fetch historical data from NASA POWER API
+            # 1. Fetch historical data
             df = fetch_historical_weather(lat, lon, days=365)
             store_weather_data(df, lat, lon)
 
-            # 2. Prepare LSTM data for Temperature
-            X, y = prepare_lstm_data(df, feature="temp", past_days=30)
+            # 2. Prepare LSTM data
+            features = ["temp", "rain", "wind"]
+            X, y = prepare_lstm_data(df, features=features, past_days=30)
 
             # 3. Train LSTM model
-            model = build_lstm_model((X.shape[1], X.shape[2]))
+            model = build_lstm_model((X.shape[1], X.shape[2]), num_features=len(features))
             model.fit(X, y, epochs=50, batch_size=16, verbose=0)
 
-            # 4. Predict next 7 days (Temperature only)
-            last_seq = df["temp"].values[-30:]
-            temp_predictions = predict_next_days(model, last_seq, n_days=7)
+            # 4. Predict next 7 days
+            last_seq = df[features].values[-30:]
+            predictions = predict_next_days(model, last_seq, n_days=7)
 
-            # 5. Build forecast table with Temperature, Rain, Wind
+            # 5. Build forecast table
             future_dates = pd.date_range(start=df["date"].iloc[-1] + pd.Timedelta(days=1), periods=7)
             for i, d in enumerate(future_dates):
                 forecast_table.append({
                     "date": d.strftime("%Y-%m-%d"),
-                    "temp": round(temp_predictions[i], 2),
-                    # For future Rain/Wind we can use last available values
-                    "rain": df["rain"].iloc[-1],
-                    "wind": df["wind"].iloc[-1],
+                    "temp": round(predictions[i][0], 2),
+                    "rain": round(predictions[i][1], 2),
+                    "wind": round(predictions[i][2], 2),
                 })
 
         except Exception as e:
             error = f"Error: {e}"
 
     return render(request, "forecast/forecast.html", {"forecast_table": forecast_table, "error": error})
-
